@@ -15,6 +15,7 @@
 #ifndef THIRD_PARTY_TPU_RAIDEN_TPU_SYNC_TRANSPORT_LIB_ADAPTER_PEREGRINE_TRANSPORT_ADAPTER_H_
 #define THIRD_PARTY_TPU_RAIDEN_TPU_SYNC_TRANSPORT_LIB_ADAPTER_PEREGRINE_TRANSPORT_ADAPTER_H_
 
+#include <cstddef>
 #include <cstdint>
 #include <memory>
 #include <string>
@@ -51,6 +52,10 @@ class PeregrineTransportAdapter : public TransportAdapter {
       RecvHooks hooks = {});
 
   ~PeregrineTransportAdapter() override = default;
+
+  absl::Status RegisterMemory(void* addr, size_t length);
+
+  absl::Status UnregisterMemory(const void* addr);
 
   absl::StatusOr<Handle> Post(absl::Span<const std::string> peers,
                               absl::Span<const Request> requests,

@@ -888,6 +888,10 @@ KVCacheManagerBase::KVCacheManagerBase(
   layers_ = StagingArena(
       std::move(host_layers->layers),
       host_allocator_ ? host_allocator_ : MakeDefaultHostBufferAllocator());
+  if (absl::Status reg_status = RegisterStagingHostBuffers();
+      !reg_status.ok()) {
+    throw std::runtime_error(std::string(reg_status.message()));
+  }
   {
     absl::MutexLock lock(allocated_host_dram_bytes_mu_);
     allocated_host_dram_bytes_ = host_layers->host_bytes;
@@ -949,6 +953,10 @@ KVCacheManagerBase::KVCacheManagerBase(
   layers_ = StagingArena(
       std::move(host_layers->layers),
       host_allocator_ ? host_allocator_ : MakeDefaultHostBufferAllocator());
+  if (absl::Status reg_status = RegisterStagingHostBuffers();
+      !reg_status.ok()) {
+    throw std::runtime_error(std::string(reg_status.message()));
+  }
   {
     absl::MutexLock lock(allocated_host_dram_bytes_mu_);
     allocated_host_dram_bytes_ = host_layers->host_bytes;
@@ -2187,6 +2195,9 @@ absl::Status KVCacheManagerBase::EnsureHostMirrorCovers(size_t storage_idx,
           "registered");
     }
   }
+  // Unregister before freeing and reallocating host mirror buffers below; abort
+  // if any MR still has an in-flight RDMA send so we never free live DMA RAM.
+  ABSL_RETURN_IF_ERROR(UnregisterStagingHostBuffers());
   size_t old_total = 0;
   size_t new_total = 0;
   auto update_bytes_on_exit = absl::MakeCleanup([this, &old_total, &new_total] {
@@ -2244,7 +2255,9 @@ absl::Status KVCacheManagerBase::EnsureHostMirrorCovers(size_t storage_idx,
       new_total += alloc_size;
     }
   }
-  return absl::OkStatus();
+  // Re-register all staging buffers (both the newly reallocated mirror slabs
+  // above and the unchanged layers unregistered before reallocation).
+  return RegisterStagingHostBuffers();
 }
 
 // ---- Bounded pool staging ------------------------------------------------

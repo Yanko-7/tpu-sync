@@ -256,6 +256,15 @@ class RaidenManagerBase : public tpu_raiden::transport::BlockTransportDelegate {
   tpu_raiden::transport::BlockTransport* InitTransportServer(
       std::vector<HostNicAddress> host_nics = {});
 
+  // Registers or unregisters all allocated `layers_` host staging buffers
+  // (`host_ptr != nullptr && host_size > 0`) with `server_` when Peregrine is
+  // active, so RDMA transports can pin them for zero-copy transfers.
+  absl::Status RegisterStagingHostBuffers();
+  // Returns non-OK (e.g., `FailedPrecondition` while an RDMA send is in flight)
+  // and keeps any still-registered addresses tracked so callers do not free or
+  // rebind live DMA memory.
+  absl::Status UnregisterStagingHostBuffers();
+
   // Protects `server_` transitions in InitTransportServer() and
   // StopTransportServer() and the teardown-safe accessors below.
   //
@@ -281,6 +290,12 @@ class RaidenManagerBase : public tpu_raiden::transport::BlockTransportDelegate {
   // because the running-transport accessors read it unlocked by contract.
   mutable absl::Mutex server_init_mu_;
   std::unique_ptr<tpu_raiden::transport::BlockTransport> server_;
+  // Base addresses of `layers_` host staging slabs currently registered with
+  // `server_`. Tracked here to deduplicate shared shard pointers and pass the
+  // exact base pointers to `UnregisterMemory()` on rebind, reallocation,
+  // rollback, or teardown.
+  std::vector<const void*> registered_host_buffers_
+      ABSL_GUARDED_BY(server_init_mu_);
 
   StagingArena layers_;
 
@@ -325,6 +340,14 @@ class RaidenManagerBase : public tpu_raiden::transport::BlockTransportDelegate {
   xla::Future<> ForEachShardNumaLocal(
       tpu_raiden::NumaThreadPool& pool,
       absl::AnyInvocable<xla::Future<>(size_t shard_idx) const> fn);
+
+ private:
+  // Registers or unregisters `layers_` host staging buffers while the caller
+  // already holds `server_init_mu_`.
+  absl::Status RegisterStagingHostBuffersLocked()
+      ABSL_EXCLUSIVE_LOCKS_REQUIRED(server_init_mu_);
+  absl::Status UnregisterStagingHostBuffersLocked()
+      ABSL_EXCLUSIVE_LOCKS_REQUIRED(server_init_mu_);
 };
 
 template <typename T>

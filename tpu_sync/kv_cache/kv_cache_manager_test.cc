@@ -4902,6 +4902,75 @@ TEST(KVCacheManagerTest, RegistersStoragePluginOnHostMemoryThatIsNotShared) {
   EXPECT_NE(manager.GetKVBackend("mock_plugin"), nullptr);
 }
 
+// Verifies KVCacheManagerBase registers staging host buffers with Peregrine on
+// startup, transfers explicit H2H pushes over Peregrine, re-registers updated
+// external pointers, and unregisters cleanly on StopTransportServer().
+TEST(KVCacheManagerTest, RegistersAndTransfersStagingHostBuffersOverPeregrine) {
+  setenv("TPU_RAIDEN_ENABLE_PEREGRINE", "6", /*overwrite=*/1);
+  absl::Cleanup reset_env = [] { unsetenv("TPU_RAIDEN_ENABLE_PEREGRINE"); };
+
+  // Phase 1: Construct sender and receiver with Peregrine explicit-push active.
+  KVCacheManagerBase sender(
+      /*num_layers=*/2, /*num_shards=*/1, /*slice_byte_size=*/64,
+      /*local_port=*/std::nullopt, /*host_blocks_to_allocate=*/2,
+      /*parallelism=*/1, /*host_allocator=*/nullptr,
+      /*bind_ip=*/std::string("127.0.0.1"));
+  KVCacheManagerBase receiver(
+      /*num_layers=*/2, /*num_shards=*/1, /*slice_byte_size=*/64,
+      /*local_port=*/std::nullopt, /*host_blocks_to_allocate=*/2,
+      /*parallelism=*/1, /*host_allocator=*/nullptr,
+      /*bind_ip=*/std::string("127.0.0.1"));
+  ASSERT_GT(sender.peregrine_local_port(), 0);
+  ASSERT_GT(receiver.peregrine_local_port(), 0);
+
+  // Phase 2: Populate sender staging blocks and transfer to receiver over
+  // Peregrine.
+  // Fills sender's layer 0 with 0x30, layer 1 with 0x31.
+  for (size_t l = 0; l < 2; ++l) {
+    TF_ASSERT_OK_AND_ASSIGN(absl::Span<uint8_t> src_buf,
+                         sender.GetHostBuffer(l, 0));
+    std::memset(src_buf.data(), static_cast<int>(0x30 + l), src_buf.size());
+  }
+  const transport::PeerEndpoint peer(
+      absl::StrCat("127.0.0.1:", *receiver.local_port()),
+      absl::StrCat("127.0.0.1:", receiver.peregrine_local_port()));
+  using H2hTransfer = std::pair<std::vector<int>, raiden::PjRtCopyFuture>;
+  TF_ASSERT_OK_AND_ASSIGN(H2hTransfer transfer,
+                       sender.H2hWrite(peer, /*src_block_ids=*/{0, 1},
+                                       /*dst_block_ids=*/{0, 1}));
+  ABSL_ASSERT_OK(transfer.second.Await());
+  // Verify receiver's staging blocks contain the transferred data.
+  for (size_t l = 0; l < 2; ++l) {
+    EXPECT_THAT(receiver.GetHostBuffer(l, 0),
+                IsOkAndHolds(::testing::Each(static_cast<uint8_t>(0x30 + l))));
+  }
+
+  // Phase 3: Re-bind both layers (2 blocks * 64 B = 128 B each) to
+  // caller-owned external buffers (`UnregisterStagingHostBuffers()` on old
+  // slabs, overwrite `layers_`, then `RegisterStagingHostBuffers()` on new
+  // pointers), verify a transfer from the rebound buffers, and stop both
+  // transports while those external buffers are still in scope.
+  constexpr size_t kLayerBytes = 2 * 64;
+  std::vector<uint8_t> external_layer0(kLayerBytes, 0x7A);
+  std::vector<uint8_t> external_layer1(kLayerBytes, 0x7B);
+  sender.SetExternalHostPointers(
+      {external_layer0.data(), external_layer1.data()},
+      {external_layer0.size(), external_layer1.size()});
+  TF_ASSERT_OK_AND_ASSIGN(H2hTransfer rebound_transfer,
+                       sender.H2hWrite(peer, /*src_block_ids=*/{0, 1},
+                                       /*dst_block_ids=*/{0, 1}));
+  ABSL_ASSERT_OK(rebound_transfer.second.Await());
+  for (size_t l = 0; l < 2; ++l) {
+    EXPECT_THAT(receiver.GetHostBuffer(l, 0),
+                IsOkAndHolds(::testing::Each(static_cast<uint8_t>(0x7A + l))));
+  }
+  // Unregister `external_layer0`/`external_layer1` and join transport threads
+  // before the vectors are freed at scope exit (also exercises idempotent
+  // teardown when `~KVCacheManagerBase()` runs next).
+  sender.StopTransportServer();
+  receiver.StopTransportServer();
+}
+
 }  // namespace
 }  // namespace kv_cache
 }  // namespace tpu_raiden
